@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "include": [
+    "/article",
+    "/article/",
+    "/article.html"
+  ],
+  "exclude": []
+}
