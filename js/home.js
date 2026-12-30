@@ -4,7 +4,7 @@
  */
 
 import { db } from './firebase.js'; 
-import { doc, getDoc, collection, query, where, documentId, getDocs } from 'https://www.gstatic.com/firebasejs/10.11.0/firebase-firestore.js';
+import { doc, getDocFromServer } from 'https://www.gstatic.com/firebasejs/10.11.0/firebase-firestore.js';
 
 const CONFIG = {
     headerUrl:     'components/header.html',
@@ -75,49 +75,78 @@ function setClass(id, className) {
    -------------------------------------------- */
 async function loadHomepageData() {
     log("Fetching test_homepage/main...");
-    const homeRef = doc(db, 'test_homepage', 'main');
-    const homeSnap = await getDoc(homeRef);
-    
-    if (!homeSnap.exists()) {
-        throw new Error('Test Homepage configuration (test_homepage/main) not found. Create it in Firebase Console first!');
-    }
-    
+    const homeSnap = await getDocFromServer(doc(db, 'test_homepage', 'main'));
+    if (!homeSnap.exists()) throw new Error('Homepage configuration unavailable.');
+
     const config = homeSnap.data();
-    log("Homepage config loaded:", config);
-
-    const allIds = new Set([
-        config.hero,
-        ...(config.featured || []),
-        ...(config.top_month || [])
-    ].filter(Boolean));
-
-    if (allIds.size === 0) {
-        log("No articles configured on test homepage.");
-        return { hero: null, featured: [], topMonth: [] };
-    }
-
-    const idsArray = Array.from(allIds);
-    const articlesMap = {};
-    
-    log(`Fetching ${idsArray.length} unique articles...`);
-    for (let i = 0; i < idsArray.length; i += 10) {
-        const chunk = idsArray.slice(i, i + 10);
-        const q = query(collection(db, 'articles'), where(documentId(), 'in', chunk));
-        const snap = await getDocs(q);
-        snap.forEach(doc => {
-            const data = doc.data();
-            articlesMap[doc.id] = { id: doc.id, ...data };
-        });
-    }
-
-    const resolved = {
-        hero: articlesMap[config.hero] || null,
-        featured: (config.featured || []).map(id => articlesMap[id]).filter(Boolean),
-        topMonth: (config.top_month || []).map(id => articlesMap[id]).filter(Boolean)
+    const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
+    // Only the visible 1 + 3 + 6 slots matter. Permit bounded fallback candidates
+    // without letting an oversized editorial config trigger unlimited paid reads.
+    const maxRawIds = 64;
+    const boundedIds = (raw, limit) => {
+        if (!Array.isArray(raw)) return [];
+        const unique = new Set();
+        for (const id of raw.slice(0, maxRawIds)) {
+            if (validId(id)) unique.add(id);
+            if (unique.size >= limit) break;
+        }
+        return [...unique];
     };
+    const reads = new Map();
+    let transientFailure = false;
+    function readArticle(id) {
+        if (!reads.has(id)) {
+            reads.set(id, (async () => {
+                try {
+                    const snap = await getDocFromServer(doc(db, 'articles', id));
+                    if (!snap.exists()) return null;
+                    const data = snap.data();
+                    if (data?.status !== 'published') return null;
+                    // Only the public card fields are needed by this page. The emergency
+                    // rules still return the complete published document: this projection
+                    // limits rendering, not the underlying Firestore response.
+                    const stringField = value => typeof value === 'string' ? value : '';
+                    return {
+                        id,
+                        title: stringField(data.title) || 'Untitled',
+                        tagline: stringField(data.tagline),
+                        category: stringField(data.category),
+                        image: stringField(data.image),
+                        imageUrl: stringField(data.imageUrl),
+                        imageAlt: stringField(data.imageAlt),
+                        createdAt: data.createdAt,
+                        monthKey: stringField(data.monthKey)
+                    };
+                } catch (err) {
+                    // An inaccessible or missing article is absent, not an outage.
+                    // Unknown and transient errors leave availability uncertain.
+                    const code = typeof err?.code === 'string' ? err.code.replace(/^firestore\//, '') : '';
+                    if (code !== 'permission-denied' && code !== 'not-found') transientFailure = true;
+                    return null;
+                }
+            })());
+        }
+        return reads.get(id);
+    }
+    async function fillSlots(raw, slots) {
+        const candidates = boundedIds(raw, slots * 3);
+        const output = [];
+        for (let i = 0; i < candidates.length && output.length < slots;) {
+            // Read at most the number of open slots per batch; backfill only
+            // failures, never speculative reads once all visible slots are filled.
+            const batch = candidates.slice(i, i + slots - output.length);
+            i += batch.length;
+            output.push(...(await Promise.all(batch.map(readArticle))).filter(Boolean));
+        }
+        return output;
+    }
 
-    log("Resolved homepage data:", resolved);
-    return resolved;
+    // Distinct sections share one read cache but retain their own slot/fallback
+    // budgets. Total article gets are at most 1 + 9 + 18 (plus one config get).
+    const hero = validId(config.hero) ? await readArticle(config.hero) : null;
+    const featured = await fillSlots(config.featured, 3);
+    const topMonth = await fillSlots(config.top_month, 6);
+    return { hero, featured, topMonth, transientFailure };
 }
 
 /* --------------------------------------------
@@ -134,11 +163,13 @@ function renderCard(article, prefix) {
         url = `/article?title=${safeTitle}&id=${article.id}`;
         
         // Add date to URL if available (only if title is also present to match structure)
-        if (article.createdAt && article.createdAt.toDate) {
+        if (typeof article.createdAt?.toDate === 'function') {
             const d = article.createdAt.toDate();
-            const safeDate = `${d.getMonth() + 1}-${d.getDate()}-${d.getFullYear()}`;
-            url = `/article?title=${safeTitle}&date=${safeDate}&id=${article.id}`;
-        } else if (article.monthKey) {
+            if (d && Number.isFinite(d.getTime?.())) {
+                const safeDate = `${d.getMonth() + 1}-${d.getDate()}-${d.getFullYear()}`;
+                url = `/article?title=${safeTitle}&date=${safeDate}&id=${article.id}`;
+            }
+        } else if (/^\d{4}-\d{1,2}$/.test(article.monthKey)) {
             url = `/article?title=${safeTitle}&date=${article.monthKey}&id=${article.id}`;
         }
     }
@@ -163,22 +194,34 @@ function renderCard(article, prefix) {
     }
 }
 
+function renderSlot(article, prefix) {
+    const link = document.getElementById(`${prefix}-link`);
+    if (link) {
+        link.hidden = !article;
+        if (!article) link.style.display = 'none';
+    }
+    if (article) renderCard(article, prefix);
+}
+
 function renderHero(article) {
-    if (article) renderCard(article, 'hero');
+    renderSlot(article, 'hero');
 }
 
 function renderFeatured(articles) {
-    // Up to 3 featured articles: card1, card2, card3
-    for (let i = 0; i < Math.min(3, articles.length); i++) {
-        renderCard(articles[i], `card${i + 1}`);
-    }
+    for (let i = 0; i < 3; i++) renderSlot(articles[i], `card${i + 1}`);
 }
 
 function renderTopMonth(articles) {
-    // Up to 6 top month articles: top1 ... top6
-    for (let i = 0; i < Math.min(6, articles.length); i++) {
-        renderCard(articles[i], `top${i + 1}`);
-    }
+    for (let i = 0; i < 6; i++) renderSlot(articles[i], `top${i + 1}`);
+}
+
+function showUnavailableMessage(message) {
+    const main = document.getElementById('main-content');
+    if (!main) return;
+    const notice = document.createElement('p');
+    notice.textContent = message;
+    notice.setAttribute('role', 'status');
+    main.prepend(notice);
 }
 
 
@@ -214,12 +257,18 @@ async function init() {
         renderFeatured(data.featured);
         renderTopMonth(data.topMonth);
 
-        // Remove shimmer effect
+        if (!data.hero && !data.featured.length && !data.topMonth.length) {
+            showUnavailableMessage(data.transientFailure ? 'Articles are temporarily unavailable.' : 'No articles are available right now.');
+        }
+    } catch (err) {
+        console.error("Error loading homepage.");
+        renderHero(null);
+        renderFeatured([]);
+        renderTopMonth([]);
+        showUnavailableMessage('Articles are temporarily unavailable.');
+    } finally {
         const main = document.getElementById('main-content');
         if (main) main.classList.remove('is-loading');
-        
-    } catch (err) {
-        console.error("Error loading homepage:", err);
     }
 }
 
